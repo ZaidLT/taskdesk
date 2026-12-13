@@ -5189,6 +5189,8 @@ type RunSnap = {
   toolEvents: [string, string][];
   unread: [string, Pushed][];
   scheduled: boolean;
+  /** The job to credit when this turn ends. Older snapshots and Care repair turns have no job id. */
+  jobId?: string;
   /** The session had taken its first step (snapshots from before this field: a turn in the middle of work had). */
   stepped?: boolean;
 } & Pick<Run, 'before' | 'asked' | 'askedIds' | 'prior' | 'fresh' | 'keepFresh' | 'compact'>;
@@ -5212,6 +5214,7 @@ export function snapshotRun(taskId: string, run: Run): RunSnap {
     toolEvents: [...(run.toolEvents ?? new Map<string, string>())],
     unread: [...run.inbox.unread],
     scheduled: scheduledRuns.has(taskId),
+    jobId: runJobs.get(taskId),
     stepped: !!run.stepped,
     before: run.before,
     asked: run.asked,
@@ -5454,7 +5457,10 @@ function resumeAfterRestart(t: Task, queued: string[], asked: boolean) {
 async function reattach(t: Task, snap: RelaySnap, queued: string[], asked: boolean) {
   const run = runFromSnap(t.id, snap.run);
   run.reattached = true;
-  if (snap.run.scheduled) scheduledRuns.add(t.id);
+  if (snap.run.scheduled) {
+    scheduledRuns.add(t.id);
+    if (snap.run.jobId) runJobs.set(t.id, snap.run.jobId);
+  }
   running.set(t.id, run);
   updateTask(t.id, { busy: true });
   for (const q of queued) run.inbox.push(q);
@@ -5483,6 +5489,8 @@ async function reattach(t: Task, snap: RelaySnap, queued: string[], asked: boole
     }
   });
   if (fellBack) {
+    // The relay never delivered this turn. The restart prompt starts a separate turn.
+    runJobs.delete(t.id);
     updateTask(t.id, { busy: false });
     resumeAfterRestart(getTask(t.id) ?? t, queued, asked);
   }

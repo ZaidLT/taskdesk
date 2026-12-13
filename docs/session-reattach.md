@@ -27,6 +27,7 @@ to die with the service. What dies is the pipe: the Agent SDK in the service own
   `initialize` as a reconnect and denies a hook that is still waiting ("The SDK host reconnected before its PreToolUse
   hook answered"), so it must never see one. Hook callback ids are deterministic for the same hooks config, so the new
   SDK answers the old ids.
+- **Scheduled runs.** `Task.relay.run.jobId` lets a reattached turn update the original job's result and failure count.
 
 ## Codex and Antigravity
 

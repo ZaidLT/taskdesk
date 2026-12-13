@@ -3,6 +3,7 @@
 // ends the turn, and a relay that is gone (attach exit 75) falls back to resuming the session.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,6 +41,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.method === 'session/prompt') {
     const text = (m.params.prompt || []).map((p) => p.text || '').join('');
     fs.appendFileSync(L + '/prompts', JSON.stringify({ sessionId: m.params.sessionId, text }) + '\\n');
+    if (text.includes('hold until restart')) {
+      fs.writeFileSync(L + '/held', JSON.stringify({ id: m.id, sessionId: m.params.sessionId }));
+      return;
+    }
     if (text.includes('Reply with the JSON object only')) out({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"action":"escalate","reason":"done"}' } } } });
     else out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Kiro answered.' } } } });
     out({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } });
@@ -47,13 +52,16 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 });
 `,
 );
-// What the relay still has after the restart: the rest of the interrupted prompt (id 4) and its answer.
+// What the relay still has after the restart: the rest of the interrupted prompt and its answer.
 const fakeAttach = path.join(dir, 'fake-attach.mjs');
 fs.writeFileSync(
   fakeAttach,
-  `const out = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
-out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'kiro-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Finished after the restart.' } } } });
-out({ jsonrpc: '2.0', id: 4, result: { stopReason: 'end_turn' } });
+  `import fs from 'node:fs';
+const out = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+const file = process.env.FAKE_LOG + '/held';
+const { id, sessionId, text } = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { id: 4, sessionId: 'kiro-1', text: 'Finished after the restart.' };
+out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+out({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
 process.stdin.resume();
 `,
 );
@@ -69,7 +77,7 @@ cmd=$1; shift
 if [ "$cmd" = attach ]; then
   echo "attach $*" >> "$L/calls"
   if [ -e "$L/gone" ]; then echo "taskdesk-relay: the session is gone" >&2; exit 75; fi
-  exec '${process.execPath}' '${fakeAttach}'
+  FAKE_LOG=$L exec '${process.execPath}' '${fakeAttach}'
 fi
 if [ "$cmd" = stop ] || [ "$cmd" = status ]; then echo "$cmd $*" >> "$L/calls"; exit 0; fi
 echo "start $*" >> "$L/calls"
@@ -123,6 +131,53 @@ test('recover: an ACP agent turn under the relay is attached again and ends with
   await until('the reattached turn ended', () => !store.getTask(t.id)?.busy && store.getEvents(t.id).some((e) => e.kind === 'assistant' && e.text.includes('Finished after the restart.')), 20_000, { detail: () => calls() + JSON.stringify(store.getEvents(t.id).map((e) => [e.kind, (e as { text?: string }).text?.slice(0, 120)])) + ' busy=' + store.getTask(t.id)?.busy });
   assert.ok(calls().includes(`attach ${unit} 100`), calls());
   assert.deepEqual(store.getEvents(t.id).filter((e) => e.kind === 'error'), []);
+});
+
+// Detach in a separate process so its in-memory job map cannot survive into recover().
+async function recoverJob(fresh: boolean, text: string) {
+  const t = newTask();
+  const job = { id: 'watch', cron: '0 * * * *', prompt: 'hold until restart', nextRunAt: Date.now() + 3600000, failures: 2, fresh };
+  store.updateTask(t.id, { status: 'input', pending: null, workflow: { jobs: [job] } });
+  store.flushTasks();
+  const held = path.join(log, 'held');
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { runJobNow, drain } from './runner.ts';
+    import { until } from './testuntil.ts';
+    const error = runJobNow(${JSON.stringify(t.id)}, 'watch');
+    if (error) throw new Error(error);
+    await until('the scheduled prompt', () => fs.existsSync(${JSON.stringify(held)}), 20_000);
+    if ((await drain(5000)).detached !== 1) throw new Error('job did not detach');
+    process.exit(0);
+  `], { cwd: import.meta.dirname, timeout: 30_000 });
+  const tasks: typeof t[] = JSON.parse(fs.readFileSync(path.join(data, 'tasks.json'), 'utf8'));
+  const saved = tasks.find((task) => task.id === t.id);
+  assert.ok(saved?.relay?.run.scheduled);
+  store.updateTask(t.id, saved);
+  fs.writeFileSync(held, JSON.stringify({ ...JSON.parse(fs.readFileSync(held, 'utf8')), text }));
+  try {
+    recover();
+    await until('the scheduled reply', () => !t.busy && store.rawEvents(t.id).some((e) => e.kind === 'assistant' && e.text === text), 20_000);
+    return { task: t, job: t.workflow!.jobs[0] };
+  } finally {
+    fs.rmSync(held, { force: true });
+  }
+}
+
+test('recover: a third failed scheduled run pauses its job and asks once', async () => {
+  const { task, job } = await recoverJob(false, 'Failed: no access.');
+  assert.equal(job.failures, 3);
+  assert.ok(job.paused);
+  assert.equal(job.last?.end, 'failed');
+  assert.equal(task.pending, 'ask');
+  assert.equal(store.getEvents(task.id).filter((e) => e.kind === 'ask').length, 1);
+});
+
+test('recover: a quiet fresh run clears prior failures and counts once', async () => {
+  const { job } = await recoverJob(true, 'Quiet: nothing new.');
+  assert.equal(job.failures, 0);
+  assert.equal(job.last?.end, 'quiet');
+  assert.equal(job.tally?.quiet, 1);
 });
 
 test('recover: an ACP agent whose relay is gone resumes its session instead', async () => {
