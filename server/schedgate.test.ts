@@ -50,6 +50,22 @@ test('runGate runs the command in a shell with its exit code and output', async 
   assert.equal((await runGate('pwd', path.join(dir, 'gone'), null, 't1')).out.trim(), os.homedir());
 });
 
+test('runGate: output after a skip line cannot start a run or log a failure', async () => {
+  const result = await runGate("printf 'TASKDESK_SKIP\\n%64000s' x; exit 2", dir, null, 't1');
+  assert.equal(result.code, 2);
+  assert.equal(result.out.length, 64_000);
+  assert.equal(gateDecision(result).run, false);
+  assert.equal(gateFailure(result), null);
+});
+
+test('runGate: trimming the middle of a line cannot create a skip', async () => {
+  const width = 64_000 - 'TASKDESK_SKIP\n'.length;
+  const result = await runGate(`printf 'prefixTASKDESK_SKIP\\n%${width}s' x`, dir, null, 't1');
+  assert.equal(result.code, 0);
+  assert.ok(result.out.startsWith('TASKDESK_SKIP'));
+  assert.equal(gateDecision(result).run, true);
+});
+
 test('a due run whose gate says skip starts no turn and shows nothing', async () => {
   const t = store.createTask({ prompt: 'x', cwd: dir, model: 'opus', title: 'Security watch' });
   store.updateTask(t.id, { status: 'input', pending: null, workflow: { jobs: [{ id: 'j', cron: '0 * * * *', prompt: 'check', nextRunAt: Date.now() - 1000, gate: 'exit 1', fresh: true }] } });

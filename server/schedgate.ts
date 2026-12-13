@@ -12,15 +12,20 @@ import { runAs, type RunAsPerson } from './runas.ts';
 
 export const SKIP_CODE = 1;
 export const SKIP_MARKER = 'TASKDESK_SKIP';
+const SKIP_LINE = new RegExp(`^${SKIP_MARKER}\\b`, 'm');
 const GATE_TIMEOUT = 60_000;
+const MAX_STDOUT = 64_000;
 const MAX_OUT = 4000;
 
-export type GateResult = { code: number | null; out: string; err: string; timedOut: boolean };
+export type GateResult = { code: number | null; out: string; err: string; timedOut: boolean; skipLine?: boolean };
 export type GateDecision = { run: false } | { run: true; note: string };
+
+// When stdout was trimmed, the cut can hide a skip line or make one out of the middle of a line.
+const hasSkipLine = (r: GateResult) => r.skipLine ?? SKIP_LINE.test(r.out);
 
 /** What a gate's result means for the run (pure). */
 export function gateDecision(r: GateResult): GateDecision {
-  if ((!r.timedOut && r.code === SKIP_CODE) || new RegExp(`^${SKIP_MARKER}\\b`, 'm').test(r.out)) return { run: false };
+  if ((!r.timedOut && r.code === SKIP_CODE) || hasSkipLine(r)) return { run: false };
   const out = r.out.trim().slice(-MAX_OUT);
   if (!r.timedOut && r.code === 0) return { run: true, note: out ? `\n\n[Taskdesk: the gate of this run printed:]\n${out}` : '' };
   const why = r.timedOut ? `did not finish in ${GATE_TIMEOUT / 1000} s` : `exited with ${r.code}`;
@@ -31,7 +36,7 @@ export function gateDecision(r: GateResult): GateDecision {
 /** A gate that went wrong, for the care failure log (care.ts; pure): a timeout, or an exit other than 0 (run) and 1 /
  *  TASKDESK_SKIP (skip). null: the gate worked. */
 export function gateFailure(r: GateResult): 'gate-timeout' | 'gate-error' | null {
-  if (r.code === SKIP_CODE || new RegExp(`^${SKIP_MARKER}\\b`, 'm').test(r.out)) return null;
+  if (r.code === SKIP_CODE || hasSkipLine(r)) return null;
   if (r.timedOut) return 'gate-timeout';
   if (r.code === 0) return null;
   return 'gate-error';
@@ -55,7 +60,22 @@ export function runGate(cmd: string, cwd: string, owner: RunAsPerson | null, tas
     let out = '';
     let err = '';
     let timedOut = false;
-    child.stdout?.on('data', (d: Buffer) => (out = (out + d.toString()).slice(-64_000)));
+    let trimmed = false;
+    let skipLine = false;
+    let lineStart = '';
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      out += chunk;
+      if (out.length <= MAX_STDOUT) return;
+      if (!skipLine) {
+        // Scan the full output before the first cut, then only the unfinished line and new data.
+        const lines = (trimmed ? lineStart + chunk : out).split(/[\r\n\u2028\u2029]/);
+        // A chunk can end inside a word. Keep just the marker and one more character for the word boundary.
+        lineStart = lines.pop()!.slice(0, SKIP_MARKER.length + 1);
+        skipLine = lines.some((line) => SKIP_LINE.test(line));
+      }
+      trimmed = true;
+      out = out.slice(-MAX_STDOUT);
+    });
     child.stderr?.on('data', (d: Buffer) => (err = (err + d.toString()).slice(-8_000)));
     let settled = false;
     let late: NodeJS.Timeout | undefined;
@@ -64,7 +84,9 @@ export function runGate(cmd: string, cwd: string, owner: RunAsPerson | null, tas
       settled = true;
       clearTimeout(timer);
       clearTimeout(late);
-      resolve({ code, out, err, timedOut });
+      const result: GateResult = { code, out, err, timedOut };
+      if (trimmed) result.skipLine = skipLine || SKIP_LINE.test(lineStart);
+      resolve(result);
     };
     const timer = setTimeout(() => {
       timedOut = true;
